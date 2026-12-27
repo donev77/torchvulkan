@@ -26,6 +26,7 @@ public:
      */
     c10::DataPtr allocate(size_t nbytes) override;
     static void deleter(void* ptr);
+    c10::DataPtr allocateOrion(size_t nbytes, bool external);
 
     void copy_data(void* dest, const void* src, std::size_t count) const override;
     void copy_host_to_device(void* dest, uint64_t dest_offset, const void* src, std::size_t count) const;

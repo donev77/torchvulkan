@@ -1,5 +1,6 @@
 #pragma once
 #include <volk.h>
+#include <atomic>
 #include <c10/core/Storage.h>
 #include <c10/core/impl/COW.h>
 
@@ -22,7 +23,15 @@ public:
     VulkanBuffer(const VulkanBuffer&) = delete;
     VulkanBuffer& operator=(const VulkanBuffer&) = delete;
 
-    VkResult createBuffer(size_t size, MemoryUsage usage);
+    VkResult createBuffer(size_t size, MemoryUsage usage, bool orionMapped = false);
+    VkResult createOrionImported(size_t size);
+    bool orionShared() const { return orion_shared_; }
+    bool hostLeased() const { return host_leased_.load(); }
+    bool acquireHost() { bool expected = false; return host_leased_.compare_exchange_strong(expected, true); }
+    void releaseHost() { host_leased_.store(false); }
+    uint64_t orionCopyBytes() const { return orion_copy_bytes_.load(); }
+    void recordOrionCopy(size_t n) { orion_copy_bytes_.fetch_add(n); }
+    uint32_t memoryFlags() const { return memory_flags_; }
     VkResult importHostPointer(void* ptr, size_t count);
 
     void* data() { return mappedData_; }
@@ -61,6 +70,11 @@ private:
     bool imported_ = false;
     bool tuning_ = false; // created while a tuner timed its candidates
     uint64_t hostOffset_ = 0;
+    bool orion_shared_ = false;
+    std::atomic<bool> host_leased_{false};
+    std::atomic<uint64_t> orion_copy_bytes_{0};
+    uint32_t memory_flags_ = 0;
+    void* owned_host_ = nullptr;
 };
 
 inline c10::DeleterFnPtr& storage_slice_deleter()

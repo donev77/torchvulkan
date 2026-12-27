@@ -181,6 +181,13 @@ OpInfo* VulkanShaderManager::buildComputeOp(
     return info;
 }
 
+static void orionCheckLease(const OpInfo& info) {
+    for (const auto* ranges : {&info.inputs, &info.outputs})
+        for (const auto& range : *ranges)
+            TORCH_CHECK(!range.base_addr || !reinterpret_cast<VulkanBuffer*>(range.base_addr)->hostLeased(),
+                        "Orion: release CPU view before using shared storage on GPU");
+}
+
 void VulkanShaderManager::dispatchShader(
     ShaderKey key,
     uint32_t subgroupSize,
@@ -191,9 +198,10 @@ void VulkanShaderManager::dispatchShader(
     uint32_t groupX, uint32_t groupY, uint32_t groupZ,
     uint32_t baseX)
 {
-    OpInfo* info = buildComputeOp(key, subgroupSize, specConstants, pushConstants, readTensors, writeTensors, groupX, groupY, groupZ, baseX);
+    std::unique_ptr<OpInfo> info(buildComputeOp(key, subgroupSize, specConstants, pushConstants, readTensors, writeTensors, groupX, groupY, groupZ, baseX));
 
     std::lock_guard<std::mutex> lock(record_mutex_);
+    orionCheckLease(*info);
     if (pushConstants.metadata != nullptr) {
         uint64_t address = registerMetadata(*pushConstants.metadata);
         std::memcpy(info->pushConstantData.data() + pushConstants.metadata_offset, &address, sizeof(address));
@@ -201,7 +209,7 @@ void VulkanShaderManager::dispatchShader(
 
     for (const MemoryRange& range : info->inputs) trackPending(range);
     for (const MemoryRange& range : info->outputs) trackPending(range);
-    operations.emplace_back(info);
+    operations.emplace_back(std::move(info));
     flushIfPending();
 }
 
@@ -222,6 +230,7 @@ double VulkanShaderManager::getTimestamp(
     delete built;
 
     std::lock_guard<std::mutex> lock(record_mutex_);
+    orionCheckLease(op);
     submit();
 
     if (pushConstants.metadata != nullptr) {
@@ -348,6 +357,8 @@ void VulkanShaderManager::dispatchCopy(
     info->outputs.push_back(MemoryRange{reinterpret_cast<uint64_t>(dst), dstOffset, count});
 
     std::lock_guard<std::mutex> lock(record_mutex_);
+    orionCheckLease(*info);
+    if (dst->orionShared()) dst->recordOrionCopy(count);
     for (const MemoryRange& range : info->inputs) trackPending(range);
     for (const MemoryRange& range : info->outputs) trackPending(range);
     operations.push_back(std::move(info));

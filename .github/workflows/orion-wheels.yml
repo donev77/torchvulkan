@@ -1,0 +1,38 @@
+name: Orion zero-copy wheels
+on:
+  push:
+    branches: [orion-zero-copy]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  wheels:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+        python: [cp312, cp313]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          submodules: recursive
+          fetch-depth: 0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.12"
+      - name: Install toolchain
+        if: runner.os != 'Linux'
+        uses: ./.github/actions/setup-toolchain
+      - name: Build wheels (no publish)
+        uses: pypa/cibuildwheel@f9b966cfadf4109556cadc5bb39ddb72d0ce664e
+        env:
+          SETUPTOOLS_SCM_PRETEND_VERSION_FOR_TORCHVULKAN: "0.3.1+orion.1"
+          CIBW_BUILD_VERBOSITY: "1"
+          CIBW_BUILD: ${{ matrix.python }}-*
+          CIBW_ARCHS: auto64
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: orion-${{ matrix.os }}-${{ matrix.python }}
+          path: wheelhouse/*.whl
+          if-no-files-found: error

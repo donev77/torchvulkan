@@ -98,6 +98,22 @@ c10::DataPtr VulkanAllocator::allocate(size_t nbytes)
     return {buffer, buffer, &VulkanAllocator::deleter, device};
 }
 
+c10::DataPtr VulkanAllocator::allocateOrion(size_t nbytes, bool external)
+{
+    TORCH_CHECK(nbytes > 0 && nbytes <= SIZE_MAX - 127, "invalid Orion allocation size");
+    c10::Device device(c10::DeviceType::PrivateUse1, VulkanContext::CurrentDevice());
+    DeviceContext* context = VulkanContext::Instance().CurrentDeviceContext();
+    auto buffer = std::make_unique<VulkanBuffer>(context);
+    VkResult result = external ? buffer->createOrionImported(nbytes) :
+        buffer->createBuffer(nbytes, MemoryUsage::DEVICE_ONLY, true);
+    TORCH_CHECK(result == VK_SUCCESS, "Orion ", external ? "external" : "mapped",
+                " allocation failed (VkResult ", result, "); no copy fallback");
+    buffer->setRequested(nbytes);
+    context->recordAllocation(buffer->size(), nbytes);
+    auto* ptr = buffer.release();
+    return {ptr, ptr, &VulkanAllocator::deleter, device};
+}
+
 void VulkanAllocator::deleter(void* ptr)
 {
     // after shutdown the owning device is gone; the process is exiting, so leave the memory to it
@@ -109,7 +125,8 @@ void VulkanAllocator::deleter(void* ptr)
                                      c10::Device(c10::DeviceType::PrivateUse1, owner->index));
 
     // a buffer that spilled into system RAM is freed, not cached
-    if (buffer->deviceLocal()) buffer->owner()->cache.deleteBuffer(buffer);
+    if (buffer->orionShared()) owner->shader_manager->destroyAfterFlush(buffer);
+    else if (buffer->deviceLocal()) buffer->owner()->cache.deleteBuffer(buffer);
     else
     {
         owner->recordBufferFree(buffer);
@@ -128,6 +145,7 @@ void VulkanAllocator::copy_host_to_device(void* dest, uint64_t dest_offset, cons
     TORCH_CHECK(src != nullptr, "torchvulkan [ERROR]: Source tensor cannot be null.");
     TORCH_CHECK(dest != nullptr, "torchvulkan [ERROR]: Destination tensor cannot be null.");
     VulkanBuffer* dstBuffer = static_cast<VulkanBuffer*>(dest);
+    TORCH_CHECK(!dstBuffer->orionShared(), "Orion shared weights require direct host writes, not H2D copy");
     DeviceContext* device = dstBuffer->owner();
 
     if (device->support_external_memory_host && count >= HOST_IMPORT_MIN_BYTES) 
@@ -159,6 +177,7 @@ void VulkanAllocator::copy_device_to_host(void* dest, const void* src, uint64_t 
     TORCH_CHECK(src != nullptr, "torchvulkan [ERROR]: Source tensor cannot be null.");
     TORCH_CHECK(dest != nullptr, "torchvulkan [ERROR]: Destination tensor cannot be null.");
     VulkanBuffer* srcBuffer = static_cast<VulkanBuffer*>(const_cast<void*>(src));
+    TORCH_CHECK(!srcBuffer->hostLeased(), "Orion: release CPU view before GPU copy");
     DeviceContext* device = srcBuffer->owner();
 
     if (device->support_external_memory_host && count >= HOST_IMPORT_MIN_BYTES) 
@@ -193,6 +212,7 @@ void VulkanAllocator::copy_device_to_device(void* dest, uint64_t dest_offset, co
     TORCH_CHECK(dest != nullptr, "torchvulkan [ERROR]: Destination tensor cannot be null.");
     VulkanBuffer* srcBuffer = static_cast<VulkanBuffer*>(const_cast<void*>(src));
     VulkanBuffer* dstBuffer = static_cast<VulkanBuffer*>(dest);
+    TORCH_CHECK(!srcBuffer->hostLeased() && !dstBuffer->hostLeased(), "Orion: release CPU view before GPU copy");
     DeviceContext* srcDevice = srcBuffer->owner();
     DeviceContext* dstDevice = dstBuffer->owner();
 

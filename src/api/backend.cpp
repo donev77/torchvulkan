@@ -1,4 +1,6 @@
 #include <torch/extension.h>
+#include <ATen/EmptyTensor.h>
+#include <c10/core/DeviceGuard.h>
 #include <torch/csrc/Generator.h>
 #include "vulkan/vulkan_context.h"
 #include "vulkan/memory.h"
@@ -8,6 +10,60 @@
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.doc() = "torchvulkan backend";
+
+    // Explicit allocation API, not a global allocator mode. Storage cannot be resized.
+    m.def("orion_empty", [](const std::vector<int64_t>& shape, at::ScalarType type, int index, bool external) {
+        TORCH_CHECK(type == at::kHalf || type == at::kFloat || type == at::kBFloat16,
+                    "Orion supports FP16, FP32 and BF16 storage");
+        c10::Device dev(c10::DeviceType::PrivateUse1, static_cast<c10::DeviceIndex>(index));
+        c10::DeviceGuard guard(dev);
+        at::detail::check_size_nonnegative(shape);
+        size_t bytes = at::detail::computeStorageNbytesContiguous(shape, c10::elementSize(type));
+        auto data = globalVulkanAllocator.allocateOrion(bytes, external);
+        auto storage = c10::make_intrusive<c10::StorageImpl>(
+            c10::StorageImpl::use_byte_size_t(), bytes, std::move(data), nullptr, false);
+        auto tensor = at::detail::make_tensor<at::TensorImpl>(
+            std::move(storage), c10::DispatchKey::PrivateUse1, c10::scalarTypeToTypeMeta(type));
+        tensor.unsafeGetTensorImpl()->set_sizes_contiguous(shape);
+        return tensor;
+    });
+
+    m.def("orion_host_view", [](const at::Tensor& tensor) {
+        TORCH_CHECK(tensor.device().type() == c10::DeviceType::PrivateUse1 &&
+                    tensor.is_contiguous() && tensor.storage_offset() == 0 &&
+                    tensor.nbytes() == tensor.storage().nbytes(), "Orion requires whole contiguous Vulkan storage");
+        auto storage = tensor.storage();
+        auto* buffer = extract_buffer(storage);
+        TORCH_CHECK(buffer && buffer->orionShared() && buffer->data(), "not Orion shared storage");
+        TORCH_CHECK(buffer->acquireHost(), "Orion storage already has a CPU view");
+        try {
+            buffer->owner()->flush();
+            // The CPU Storage owns the original Vulkan Storage, even if the Python GPU tensor dies.
+            return at::from_blob(buffer->data(), tensor.sizes(),
+                [storage, buffer](void*) { buffer->releaseHost(); },
+                at::TensorOptions().device(at::kCPU).dtype(tensor.scalar_type()));
+        } catch (...) {
+            buffer->releaseHost();
+            throw;
+        }
+    });
+
+    m.def("orion_info", [](const at::Tensor& tensor) {
+        TORCH_CHECK(tensor.device().type() == c10::DeviceType::PrivateUse1, "expected Vulkan tensor");
+        auto* buffer = extract_buffer(tensor.storage());
+        TORCH_CHECK(buffer && buffer->orionShared(), "not Orion shared storage");
+        py::dict d;
+        d["mode"] = buffer->imported() ? "external" : "mapped";
+        d["host_visible"] = bool(buffer->memoryFlags() & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+        d["host_coherent"] = bool(buffer->memoryFlags() & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        d["device_local"] = buffer->deviceLocal();
+        d["storage_bytes"] = buffer->requested();
+        d["allocation_bytes"] = buffer->size();
+        d["transfer_bytes_into_storage"] = buffer->orionCopyBytes();
+        d["host_leased"] = buffer->hostLeased();
+        d["device_address"] = buffer->bufferAddress();
+        return d;
+    });
 
     m.def("is_available", []() -> bool {
         try {

@@ -227,3 +227,22 @@ def _register_multiprocessing_reducer():
         ForkingPickler.register(cls, reduce_tensor)
 
 _register_multiprocessing_reducer()
+
+
+def orion_empty(shape, *, dtype=torch.float16, device=None, mode="mapped"):
+    """Experimental non-resizable shared storage. Explicit opt-in; no copy fallback."""
+    if mode not in ("mapped", "external"):
+        raise ValueError("mode must be mapped or external")
+    index = _device_index(device)
+    if index < 0:
+        index = current_device()
+    return _C.orion_empty(list(shape), dtype, index, mode == "external")
+
+def orion_host_view(tensor):
+    """Exclusive CPU alias. Drop ALL aliases before GPU use; never access concurrently.
+    The CPU view holds the backing allocation alive and synchronizes pending GPU work.
+    """
+    return _C.orion_host_view(tensor)
+
+def orion_info(tensor):
+    return _C.orion_info(tensor)
